@@ -1,53 +1,80 @@
 # jdbc-slow-query-capture
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/Trysac/u602-jdbc-slow-query-capture/actions/workflows/ci.yml/badge.svg)](https://github.com/Trysac/u602-jdbc-slow-query-capture/actions/workflows/ci.yml)
+A JDBC `DataSource` wrapper that captures slow queries with their duration, execution plan, and the application frame that sent them.
 
-DataSource wrapper that captures slow JDBC queries with their duration, execution plan and the application frame that sent them
+## Features
 
-## Problem
+- Times `Statement`, `PreparedStatement`, and `CallableStatement` for `execute`, `executeQuery`, `executeUpdate`, `executeBatch`, `executeLargeUpdate`, and `executeLargeBatch`. A slow statement that fails is recorded too.
+- Records queries whose measured duration is greater than the configured threshold (default 100 ms).
+- Stores SQL (truncated to `maxSqlLength`, default 10,000 characters), duration, caller frame (`Class.method(File.java:line)`), parameter count, optional parameter values, and optional execution plan.
+- Buffer keeps the latest `maxEntries` slow queries (default 100); when full, the oldest entry is evicted.
+- Optional `SlowQueryListener` callback.
+- `DefaultPlanProvider` prepares `EXPLAIN <sql>` on a separate connection from the wrapped `DataSource`, with every parameter bound to null; plans were tested on H2 only.
 
-Describe in two or three sentences the concrete problem this utility solves, who hits it, and what
-they do today without it. Replace this paragraph when the first real feature lands.
+## Installation
 
-## Install
+This package is not published to a repository. Build and install it from a source checkout of this repository:
 
-Maven coordinates `io.github.trysac:jdbc-slow-query-capture`. Until it is published to Maven Central, build
-it from a release tag with `mvn install`, then declare:
+```bash
+mvn install
+```
+
+Then add the dependency to your `pom.xml`:
 
 ```xml
 <dependency>
-  <groupId>io.github.trysac</groupId>
-  <artifactId>jdbc-slow-query-capture</artifactId>
-  <version>0.1.0</version>
+    <groupId>io.github.trysac</groupId>
+    <artifactId>jdbc-slow-query-capture</artifactId>
+    <version>0.1.0</version>
 </dependency>
 ```
-
-Requires Java 21 or newer. No dependencies outside the standard library.
 
 ## Usage
 
 ```java
-import io.github.trysac.jdbc_slow_query_capture.Text;
+import io.github.trysac.jdbc_slow_query_capture.*;
+import javax.sql.DataSource;
+import java.time.Duration;
 
-// normalize trims surrounding whitespace and lower-cases the text.
-String name = Text.normalize("  Hello World "); // "hello world"
-
-// Blank input is rejected explicitly instead of returning an empty string.
-Text.normalize("   "); // throws BlankInputException ("input is blank")
+SlowQueryDataSource wrap(DataSource original) {
+  return SlowQueryDataSource.wrap(original)
+      .threshold(Duration.ofMillis(200))
+      .planProvider(new DefaultPlanProvider())
+      .listener(query -> System.out.println(query.duration() + " " + query.sql()))
+      .build();
+}
 ```
 
-## Documentation
+`SlowQueryDataSource.slowQueries()` returns a snapshot list of captured `SlowQuery` entries (oldest first). A `SlowQueryListener` can be configured with `listener(...)`.
 
-- [Architecture](docs/ARCHITECTURE.md) and [decisions](docs/decisions/)
-- [Testing](docs/TESTING.md) and [security](docs/SECURITY.md)
-- [Project record](docs/PROJECT.md) and [stack](docs/STACK.md)
-- [Changelog](CHANGELOG.md) and [contributing guide](CONTRIBUTING.md)
+## Public API
+
+- `SlowQueryDataSource.wrap(DataSource)` returns a builder. Builder options: `threshold(Duration)` (positive; default 100 ms), `maxEntries(int)` (positive; default 100), `withParameters()` / `withoutParameters()` (default off), `clock(Clock)` (default `Clock.systemUTC()`), `planProvider(PlanProvider)` (nullable), `listener(SlowQueryListener)` (nullable), `maxSqlLength(int)` (positive; default 10,000), and `build()`. Invalid builder values throw `IllegalArgumentException` with messages `threshold must be positive`, `maxEntries must be positive`, or `maxSqlLength must be positive`; null `DataSource`, threshold, or clock arguments throw `NullPointerException`.
+- `slowQueries()` returns an immutable snapshot of the bounded buffer in insertion order; oldest entries are evicted when `maxEntries` is reached.
+- `SlowQuery` exposes `sql()`, `duration()`, `caller()`, `parameterCount()`, `parameters()`, and `plan()`. SQL longer than `maxSqlLength` is truncated and ends with `...`. `parameters()` is empty unless `withParameters()` was enabled; `plan()` is empty when no provider is configured or plan retrieval fails.
+- `PlanProvider.getPlan(Connection, String)` is called on a separate connection, only when the slow statement is a single `select` or `with` query. If it throws `SQLException` or `RuntimeException`, the captured query's `plan()` is empty and the original query result is unchanged. With a connection pool, leave room for that second connection: with a pool of one, the plan waits until the pool gives up.
+- `DefaultPlanProvider` implements `PlanProvider` by preparing `EXPLAIN <sql>` and binding null to its parameters, so the plan can differ from the one used for the real values. It is intended for databases that support `EXPLAIN`; it was tested on H2.
+- `SlowQueryListener.onSlowQuery(SlowQuery)` is called on the executing thread after a slow query is added to the buffer. A `RuntimeException` from the listener is logged at `FINE` and does not reach the application.
+- JDBC `SQLException`s from the wrapped `DataSource` propagate unchanged. `unwrap(DataSource.class)` returns the original `DataSource`.
 
 ## How to verify
 
-Run `make ci` from the repository root. It runs the same gate as the factory and CI, and it must pass before a pull request.
+Run the test suite:
+
+```bash
+mvn test
+```
+
+Run every check of this repository (format, lint, tests, docs, secrets, audit):
+
+```bash
+java scripts/Check.java
+```
+
+The JaCoCo report is written to `target/site/jacoco/index.html`.
 
 ## License
 
-[MIT](LICENSE) (c) 2026 Miguel Gomez
+MIT
+
+Security notes: [docs/SECURITY.md](docs/SECURITY.md).
