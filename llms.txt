@@ -1,16 +1,15 @@
 # jdbc-slow-query-capture
 
-> DataSource wrapper that captures slow JDBC queries with their duration, execution plan and the application frame that sent them Maven artifact `io.github.trysac:jdbc-slow-query-capture`, Java package
-> `io.github.trysac.jdbc_slow_query_capture`, MIT licensed, Java >= 21, standard library only.
+> DataSource wrapper that captures slow JDBC queries with their duration, execution plan and the application frame that sent them. Maven artifact `io.github.trysac:jdbc-slow-query-capture`, Java package `io.github.trysac.jdbc_slow_query_capture`, MIT licensed, Java >= 21, standard library only.
 
 ## Docs
 
 - [README](README.md): problem, install, usage example
-- [AGENTS](AGENTS.md): commands, folder map, conventions, limits
 - [Architecture](docs/ARCHITECTURE.md): shape of the library and its public API
 - [Testing](docs/TESTING.md): how to run and extend the tests
+- [Project](docs/PROJECT.md): objective, scope and out-of-scope
+- [Security](docs/SECURITY.md): threat model and publishing notes
 
 ## Optional
 
 - [Stack](docs/STACK.md): tools used and discarded
-- [Changelog](CHANGELOG.md): release history

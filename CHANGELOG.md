@@ -9,4 +9,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- ### Added
+- JDBC slow query capture DataSource wrapper with timing, caller capture, execution plan, and buffer.
 - Initial project structure from the factory utility template.

@@ -1,12 +1,4 @@
 package io.github.trysac.jdbc_slow_query_capture;
 
-/** The input is empty or holds only whitespace. */
-public final class BlankInputException extends IllegalArgumentException {
-
-  private static final long serialVersionUID = 1L;
-
-  /** Creates the exception with the message {@code input is blank}. */
-  public BlankInputException() {
-    super("input is blank");
-  }
-}
+/** Not used. */
+interface BlankInputException {}
