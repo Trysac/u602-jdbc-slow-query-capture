@@ -29,8 +29,7 @@ final class CallerFinder {
         || className.equals(SlowQueryDataSource.class.getName())
         || className.startsWith(SlowQueryDataSource.class.getName() + "$")
         || className.equals(TimingHandler.class.getName())
-        || className.startsWith(TimingHandler.class.getName() + "$")
-        || className.contains("$Proxy");
+        || className.startsWith(TimingHandler.class.getName() + "$");
   }
 
   private static String format(StackTraceElement element) {

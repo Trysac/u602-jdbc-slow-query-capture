@@ -1,6 +1,8 @@
 package io.github.trysac.jdbc_slow_query_capture;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -37,7 +39,8 @@ public final class SlowQuery {
     this.duration = Objects.requireNonNull(duration, "duration");
     this.caller = Objects.requireNonNull(caller, "caller");
     this.parameterCount = parameterCount;
-    this.parameters = parameters == null ? List.of() : List.copyOf(parameters);
+    this.parameters =
+        parameters == null ? List.of() : Collections.unmodifiableList(new ArrayList<>(parameters));
     this.plan = plan == null ? "" : plan;
   }
 
@@ -56,6 +59,9 @@ public final class SlowQuery {
   private static String truncateSql(String sql, int maxLength) {
     if (sql.length() <= maxLength) {
       return sql;
+    }
+    if (maxLength < 3) {
+      return sql.substring(0, maxLength);
     }
     return sql.substring(0, maxLength - 3) + "...";
   }

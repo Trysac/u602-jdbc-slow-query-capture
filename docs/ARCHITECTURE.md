@@ -6,20 +6,19 @@
 
 ## Components
 
-- **`SlowQueryDataSource`**: Main `DataSource` wrapper. Holds configuration (threshold, max entries, clock, plan provider, listener, max SQL length) and a synchronized `ArrayDeque` buffer of `SlowQuery` objects. Provides `captureSlowQuery` for the proxy handler and `slowQueries()` for retrieval. Delegates `DataSource` methods and handles `unwrap` / `isWrapperFor`.
-- **`TimingHandler`**: `InvocationHandler` backing the JDBC proxies. Wraps `Connection`, `Statement`, `PreparedStatement`, and `CallableStatement`, times `execute`, `executeQuery`, `executeUpdate`, and `executeBatch`, records positional parameter values when parameter capture is enabled, and tracks `addBatch` / `clearBatch` SQL for statement batches.
-- **`TimedConnection` / `TimedStatement` / `TimedPreparedStatement` / `TimedCallableStatement`**: Comment-only source files; no classes are declared there. Connection and statement wrapping is done by `TimingHandler` through dynamic proxies.
+- **`SlowQueryDataSource`**: Main `DataSource` wrapper. Holds configuration (threshold, max entries, clock, plan provider, listener, max SQL length) and a synchronized `ArrayDeque` buffer of `SlowQuery` objects. Provides `capture` for the proxy handler and `slowQueries()` for retrieval. Delegates `DataSource` methods and handles `unwrap` / `isWrapperFor`.
+- **`TimingHandler`**: `InvocationHandler` backing the JDBC proxies. Wraps `Connection`, `Statement`, `PreparedStatement`, and `CallableStatement`, times `execute`, `executeQuery`, `executeUpdate`, `executeLargeUpdate`, `executeBatch`, and `executeLargeBatch` (also when they fail), rethrows the driver's exception, records parameters by position or name, and tracks `addBatch` / `clearBatch` SQL for statement batches.
+- **`SqlText`**: Decides whether a statement is a single `select` or `with` query, the only kind that is explained.
 - **`SlowQuery`**: Immutable snapshot containing SQL (truncated to `maxSqlLength`), duration, caller, parameter count, parameter values (empty unless parameter capture was enabled), and plan (empty if unavailable).
-- **`PlanProvider`**: Functional interface for obtaining execution plans. `DefaultPlanProvider` runs `EXPLAIN <sql>` on a separate connection from the original `DataSource` and returns the result set as text.
+- **`PlanProvider`**: Functional interface for obtaining execution plans. `DefaultPlanProvider` prepares `EXPLAIN <sql>`, with null parameters, on a separate connection from the original `DataSource` and returns the result set as text.
 - **`SlowQueryListener`**: Functional interface for callbacks when a slow query is captured.
-- **`CallerFinder`**: Walks the current thread stack and returns the first frame outside this library, outside `java.`, `javax.`, and `jdk.` packages, and outside proxy frames, formatted as `Class.method(File.java:line)` when file and line are available.
-- **`BlankInputException` / `Text`**: Package-private interfaces with no behavior and no references in the codebase.
+- **`CallerFinder`**: Walks the current thread stack and returns the first frame outside this library and outside `java.`, `javax.`, and `jdk.` packages (which hold the proxy frames), formatted as `Class.method(File.java:line)` when file and line are available.
 
 ## Thread Safety
 
-- The buffer is synchronized; `slowQueries()` returns an immutable snapshot, and `captureSlowQuery` may be called concurrently from multiple statement executions.
+- The buffer is synchronized; `slowQueries()` returns an immutable snapshot, and `capture` may be called concurrently from multiple statement executions.
 - All other configuration fields are set at construction and are immutable after `build()`.
-- A configured `SlowQueryListener` is called after the synchronized buffer update and outside the buffer lock; listener code may run concurrently for different slow queries.
+- A configured `SlowQueryListener` is called after the synchronized buffer update and outside the buffer lock; listener code may run concurrently for different slow queries. Its runtime exceptions are logged at `FINE`.
 
 ## Design Decisions
 

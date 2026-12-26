@@ -12,16 +12,16 @@ The tests use JUnit 5 and jqwik and run against an H2 in-memory database. The Ja
 
 - Tests are deterministic: they use H2 in-memory databases and `FakeClock`; no network and no wall-clock sleep.
 - Unit tests assert returned values, thrown exceptions and messages (for example, builder validation messages `threshold must be positive`).
-- The property test in `TextPropertiesTest` checks that the slow-query buffer never exceeds `maxEntries`.
+- The properties in `SlowQueryBufferPropertiesTest` compare the buffer with the tail of a plain list and check that only durations above the threshold are slow.
 
 ## Tiers
 
-The suite contains unit tests (`TextTest`) and property-based tests (`TextPropertiesTest`). No external-tool or CI-only conformance tier is defined in the test sources.
+The suite contains unit tests (`SlowQueryDataSourceTest`) and property-based tests (`SlowQueryBufferPropertiesTest`). No external-tool or CI-only conformance tier is defined in the test sources.
 
 ## Layout
 
 Tests live in `src/test/java/io/github/trysac/jdbc_slow_query_capture/`:
 
-- `TextTest.java` — unit tests for `SlowQueryDataSource`: builder validation, threshold behavior, buffer eviction, parameter capture, plan provider success/failure, caller filtering, timing of `execute`, `executeQuery`, `executeUpdate`, `executeBatch`, `CallableStatement`, listener notification, delegation, `unwrap`/`isWrapperFor`, and `SQLException` propagation.
-- `TextPropertiesTest.java` — jqwik property test `bufferSizeNeverExceedsMaxEntries` for `maxEntries` from 1 to 10.
+- `SlowQueryDataSourceTest.java` — unit tests: builder validation, threshold, every `execute` variant of the three statement kinds, caller, plans, parameters, buffer, listener, truncation, delegation, `unwrap` / `isWrapperFor`, and `SQLException` propagation. H2 is the database; a stub driver covers driver failures, named parameters, and `executeLargeBatch`.
+- `SlowQueryBufferPropertiesTest.java` — jqwik properties of the buffer and the threshold.
 - `FakeClock.java` — test `Clock` returning a predefined sequence of instants; used instead of sleeping.

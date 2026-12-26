@@ -6,217 +6,197 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.sql.CallableStatement;
 import java.sql.Connection;
-import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
-import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
-/** Timing handler backing the JDBC proxies. */
-final class TimingHandler implements InvocationHandler {
+/** Wraps connections and statements in proxies that time every execution. */
+final class TimingHandler {
 
-  private final Object target;
-  private final SlowQueryDataSource dataSource;
-  private final String sql;
-  private final List<Object> parameterValues = new ArrayList<>();
-  private int parameterCount = -1;
-  private String lastBatchSql;
+  private static final Object[] NO_ARGUMENTS = {};
 
-  private TimingHandler(Object target, SlowQueryDataSource dataSource, String sql) {
-    this.target = target;
-    this.dataSource = dataSource;
-    this.sql = sql;
+  private static final Set<String> EXECUTIONS =
+      Set.of(
+          "execute",
+          "executeQuery",
+          "executeUpdate",
+          "executeLargeUpdate",
+          "executeBatch",
+          "executeLargeBatch");
+
+  private TimingHandler() {}
+
+  /** Returns a connection whose statements report slow executions to the source. */
+  static Connection wrapConnection(Connection target, SlowQueryDataSource source) {
+    return proxy(Connection.class, new ConnectionHandler(target, source));
   }
 
-  static Connection wrapConnection(Connection connection, SlowQueryDataSource dataSource) {
-    return wrap(Connection.class, connection, dataSource, null);
-  }
-
-  private static <T> T wrap(
-      Class<T> iface, Object target, SlowQueryDataSource dataSource, String sql) {
-    return iface.cast(
+  private static <T> T proxy(Class<T> type, InvocationHandler handler) {
+    return type.cast(
         Proxy.newProxyInstance(
-            iface.getClassLoader(),
-            new Class<?>[] {iface},
-            new TimingHandler(target, dataSource, sql)));
+            TimingHandler.class.getClassLoader(), new Class<?>[] {type}, handler));
   }
 
-  private static Statement wrapStatement(
-      Statement statement, SlowQueryDataSource dataSource, String sql) {
-    return wrap(Statement.class, statement, dataSource, sql);
-  }
+  /** Forwards calls to the driver object and rethrows its exceptions unchanged. */
+  private abstract static class DelegatingHandler implements InvocationHandler {
 
-  private static PreparedStatement wrapPreparedStatement(
-      PreparedStatement statement, SlowQueryDataSource dataSource, String sql) {
-    return wrap(PreparedStatement.class, statement, dataSource, sql);
-  }
+    private final Object target;
 
-  private static CallableStatement wrapCallableStatement(
-      CallableStatement statement, SlowQueryDataSource dataSource, String sql) {
-    return wrap(CallableStatement.class, statement, dataSource, sql);
-  }
-
-  @Override
-  public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-    if (method.getDeclaringClass() == Object.class) {
-      return invokeObject(proxy, method, args);
+    DelegatingHandler(Object target) {
+      this.target = target;
     }
-    String name = method.getName();
-    if (target instanceof Connection) {
-      if (name.equals("createStatement")) {
-        Statement statement = (Statement) invokeTarget(method, args);
-        return wrapStatement(statement, dataSource, null);
+
+    abstract Object handle(Object proxy, Method method, Object[] arguments) throws Throwable;
+
+    @Override
+    public final Object invoke(Object proxy, Method method, Object[] arguments) throws Throwable {
+      Object[] values = arguments == null ? NO_ARGUMENTS : arguments;
+      if (method.getDeclaringClass() == Object.class) {
+        return switch (method.getName()) {
+          case "equals" -> proxy == values[0];
+          case "hashCode" -> System.identityHashCode(proxy);
+          default -> "SlowQueryProxy@" + Integer.toHexString(System.identityHashCode(proxy));
+        };
       }
-      if (name.equals("prepareStatement")) {
-        String sqlText = firstStringArg(args);
-        PreparedStatement prepared = (PreparedStatement) invokeTarget(method, args);
-        return wrapPreparedStatement(prepared, dataSource, sqlText);
-      }
-      if (name.equals("prepareCall")) {
-        String sqlText = firstStringArg(args);
-        CallableStatement callable = (CallableStatement) invokeTarget(method, args);
-        return wrapCallableStatement(callable, dataSource, sqlText);
-      }
-      return invokeTarget(method, args);
+      return handle(proxy, method, values);
     }
-    if (target instanceof PreparedStatement) {
-      if (name.equals("clearParameters")) {
-        parameterValues.clear();
-        parameterCount = 0;
-        return invokeTarget(method, args);
-      }
-      if (isPositionalSetter(method, name, args)) {
-        record((Integer) args[0], args[1]);
-        return invokeTarget(method, args);
+
+    final Object callTarget(Method method, Object[] arguments) throws Throwable {
+      try {
+        return method.invoke(target, arguments);
+      } catch (InvocationTargetException e) {
+        throw e.getTargetException();
       }
     }
-    if (target instanceof Statement) {
-      if (name.equals("addBatch")
-          && sql == null
-          && args != null
-          && args.length == 1
-          && args[0] instanceof String) {
-        lastBatchSql = (String) args[0];
-        return invokeTarget(method, args);
+  }
+
+  private static final class ConnectionHandler extends DelegatingHandler {
+
+    private final SlowQueryDataSource source;
+
+    ConnectionHandler(Connection target, SlowQueryDataSource source) {
+      super(target);
+      this.source = source;
+    }
+
+    @Override
+    Object handle(Object proxy, Method method, Object[] arguments) throws Throwable {
+      Object result = callTarget(method, arguments);
+      return switch (method.getName()) {
+        case "createStatement" -> statement(Statement.class, result, proxy, null);
+        case "prepareStatement" ->
+            statement(PreparedStatement.class, result, proxy, (String) arguments[0]);
+        case "prepareCall" ->
+            statement(CallableStatement.class, result, proxy, (String) arguments[0]);
+        default -> result;
+      };
+    }
+
+    private <T> T statement(Class<T> type, Object target, Object connection, String sql) {
+      return proxy(type, new StatementHandler(target, source, connection, sql));
+    }
+  }
+
+  private static final class StatementHandler extends DelegatingHandler {
+
+    private final SlowQueryDataSource source;
+    private final Object connection;
+    private final String preparedSql;
+    private final List<String> batch = new ArrayList<>();
+    private final TreeMap<Integer, Object> positional = new TreeMap<>();
+    private final Map<String, Object> named = new LinkedHashMap<>();
+
+    StatementHandler(
+        Object target, SlowQueryDataSource source, Object connection, String preparedSql) {
+      super(target);
+      this.source = source;
+      this.connection = connection;
+      this.preparedSql = preparedSql;
+    }
+
+    @Override
+    Object handle(Object proxy, Method method, Object[] arguments) throws Throwable {
+      if (EXECUTIONS.contains(method.getName())) {
+        return execute(method, arguments);
       }
-      if (name.equals("clearBatch")) {
-        lastBatchSql = null;
-        return invokeTarget(method, args);
+      Object result = callTarget(method, arguments);
+      if (method.getName().equals("getConnection")) {
+        return connection;
       }
-      if (isTimedMethod(name)) {
-        String sqlText = sql;
-        if (sqlText == null) {
-          if (args != null && args.length > 0 && args[0] instanceof String) {
-            sqlText = (String) args[0];
-          } else if (name.equals("executeBatch")) {
-            sqlText = lastBatchSql;
-          }
+      remember(method.getName(), arguments);
+      return result;
+    }
+
+    private Object execute(Method method, Object[] arguments) throws Throwable {
+      boolean isBatch = method.getName().endsWith("Batch");
+      String sql = sqlOf(arguments);
+      Instant start = source.clock().instant();
+      try {
+        return callTarget(method, arguments);
+      } finally {
+        Duration duration = Duration.between(start, source.clock().instant());
+        if (isBatch) {
+          batch.clear();
         }
-        return timed(method, args, sqlText);
+        if (source.isSlow(duration)) {
+          source.capture(
+              sql,
+              duration,
+              CallerFinder.findCaller(),
+              parameterCount(),
+              parameterValues(),
+              !isBatch);
+        }
       }
     }
-    return invokeTarget(method, args);
-  }
 
-  private static boolean isPositionalSetter(Method method, String name, Object[] args) {
-    return name.startsWith("set")
-        && args != null
-        && args.length >= 2
-        && args[0] instanceof Integer
-        && method.getDeclaringClass() != Statement.class;
-  }
+    private String sqlOf(Object[] arguments) {
+      if (arguments.length > 0 && arguments[0] instanceof String text) {
+        return text;
+      }
+      return preparedSql == null ? String.join("; ", batch) : preparedSql;
+    }
 
-  private static boolean isTimedMethod(String name) {
-    return name.equals("execute")
-        || name.equals("executeQuery")
-        || name.equals("executeUpdate")
-        || name.equals("executeBatch");
-  }
+    private void remember(String name, Object[] arguments) {
+      if (name.startsWith("set") && arguments.length >= 2) {
+        boolean keep = source.withParameters() && !name.equals("setNull");
+        Object value = keep ? arguments[1] : null;
+        if (arguments[0] instanceof Integer index) {
+          positional.put(index, value);
+        } else {
+          named.put(String.valueOf(arguments[0]), value);
+        }
+      } else if (name.equals("clearParameters")) {
+        positional.clear();
+        named.clear();
+      } else if (name.equals("addBatch") && arguments.length == 1) {
+        batch.add((String) arguments[0]);
+      } else if (name.equals("clearBatch")) {
+        batch.clear();
+      }
+    }
 
-  private static String firstStringArg(Object[] args) {
-    if (args != null && args.length > 0 && args[0] instanceof String) {
-      return (String) args[0];
+    private int parameterCount() {
+      return (positional.isEmpty() ? 0 : positional.lastKey()) + named.size();
     }
-    return null;
-  }
 
-  private Object timed(Method method, Object[] args, String sqlText) throws Throwable {
-    int paramCount = 0;
-    List<Object> parameters = List.of();
-    if (target instanceof PreparedStatement) {
-      paramCount = resolveParameterCount();
-      parameters = capturedParameters(paramCount);
+    private List<Object> parameterValues() {
+      List<Object> values = new ArrayList<>();
+      if (source.withParameters()) {
+        int last = positional.isEmpty() ? 0 : positional.lastKey();
+        for (int index = 1; index <= last; index++) {
+          values.add(positional.get(index));
+        }
+        values.addAll(named.values());
+      }
+      return values;
     }
-    Instant start = dataSource.clock().instant();
-    Object result = invokeTarget(method, args);
-    Instant end = dataSource.clock().instant();
-    Duration duration = Duration.between(start, end);
-    dataSource.captureSlowQuery(
-        sqlText == null ? "" : sqlText,
-        duration,
-        CallerFinder.findCaller(),
-        paramCount,
-        parameters);
-    return result;
-  }
-
-  private int resolveParameterCount() {
-    if (parameterCount >= 0) {
-      return parameterCount;
-    }
-    try {
-      ParameterMetaData metadata = ((PreparedStatement) target).getParameterMetaData();
-      parameterCount = metadata.getParameterCount();
-    } catch (SQLException e) {
-      parameterCount = parameterValues.size();
-    }
-    return parameterCount;
-  }
-
-  private List<Object> capturedParameters(int count) {
-    if (!dataSource.withParameters()) {
-      return List.of();
-    }
-    List<Object> result = new ArrayList<>(parameterValues);
-    while (result.size() < count) {
-      result.add(null);
-    }
-    return result;
-  }
-
-  private void record(int parameterIndex, Object value) {
-    if (!dataSource.withParameters()) {
-      return;
-    }
-    while (parameterValues.size() < parameterIndex) {
-      parameterValues.add(null);
-    }
-    parameterValues.set(parameterIndex - 1, value);
-  }
-
-  private Object invokeTarget(Method method, Object[] args) throws Throwable {
-    try {
-      return method.invoke(target, args);
-    } catch (InvocationTargetException e) {
-      throw e.getCause();
-    }
-  }
-
-  @SuppressWarnings("ReferenceEquality")
-  private static Object invokeObject(Object proxy, Method method, Object[] args) {
-    String name = method.getName();
-    if (name.equals("equals")) {
-      return proxy == args[0];
-    }
-    if (name.equals("hashCode")) {
-      return System.identityHashCode(proxy);
-    }
-    if (name.equals("toString")) {
-      return "SlowQueryProxy@" + Integer.toHexString(System.identityHashCode(proxy));
-    }
-    throw new UnsupportedOperationException(name);
   }
 }

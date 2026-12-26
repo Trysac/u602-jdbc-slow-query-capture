@@ -14,14 +14,22 @@ import javax.sql.DataSource;
 
 /**
  * A {@link DataSource} wrapper that captures slow JDBC queries. It times every statement execution
- * ({@code execute}, {@code executeQuery}, {@code executeUpdate}, {@code executeBatch}) and records
- * those exceeding a configurable threshold. For each slow query, it stores the SQL, duration, the
- * application frame that issued it, parameter count (and optionally values), and optionally an
- * execution plan obtained from a {@link PlanProvider}.
+ * ({@code execute}, {@code executeQuery}, {@code executeUpdate}, {@code executeBatch} and the large
+ * variants) and records those exceeding a configurable threshold. For each slow query, it stores
+ * the SQL, duration, the application frame that issued it, parameter count (and optionally values),
+ * and optionally an execution plan obtained from a {@link PlanProvider}.
  *
  * <p>Use the builder returned by {@link #wrap(DataSource)} to configure and create an instance. The
  * wrapper delegates all {@link DataSource} methods to the original, but returns wrapped {@link
- * Connection}s that time their statements.
+ * Connection}s that time their statements. {@link java.sql.ResultSet#getStatement()} still returns
+ * the statement of the driver.
+ *
+ * <p>The plan provider and the listener run on the thread that executed the slow statement, before
+ * the call returns. The plan needs a second connection, obtained with the default credentials while
+ * the first one is in use: with a pool of a single connection it waits until the pool gives up.
+ *
+ * <p>The default clock is the wall clock, so a clock adjustment during a statement changes its
+ * measured duration; pass another one with {@link Builder#clock(Clock)} if that matters.
  */
 public final class SlowQueryDataSource implements DataSource {
 
@@ -46,7 +54,7 @@ public final class SlowQueryDataSource implements DataSource {
     this.planProvider = builder.planProvider;
     this.listener = builder.listener;
     this.maxSqlLength = builder.maxSqlLength;
-    this.buffer = new ArrayDeque<>(maxEntries);
+    this.buffer = new ArrayDeque<>();
   }
 
   /**
@@ -59,29 +67,35 @@ public final class SlowQueryDataSource implements DataSource {
     return new Builder(dataSource);
   }
 
+  /** Tells whether an execution of this duration must be recorded. */
+  boolean isSlow(Duration duration) {
+    return duration.compareTo(threshold) > 0;
+  }
+
   /**
-   * Captures a slow query if its duration exceeds the threshold. Called by wrapped statements after
-   * execution. This method is thread-safe.
+   * Records one slow execution. Neither the plan provider nor the listener can change the result of
+   * the query: what they throw is logged at {@code FINE}. This method is thread-safe.
    *
-   * @param sql the SQL text (possibly truncated)
-   * @param duration the execution duration
-   * @param caller the application caller string
-   * @param parameterCount number of parameters
-   * @param parameters list of parameter values (empty if disabled)
+   * @param sql the full SQL text
+   * @param duration how long the execution took
+   * @param caller the first stack frame outside the wrapper
+   * @param parameterCount the number of bound parameters
+   * @param parameters the bound values, empty when they are hidden
+   * @param planAllowed whether the execution was a single statement, not a batch
    */
-  void captureSlowQuery(
-      String sql, Duration duration, String caller, int parameterCount, List<Object> parameters) {
-    if (duration.compareTo(threshold) <= 0) {
-      return;
-    }
+  void capture(
+      String sql,
+      Duration duration,
+      String caller,
+      int parameterCount,
+      List<Object> parameters,
+      boolean planAllowed) {
     String plan = "";
-    if (planProvider != null) {
+    if (planProvider != null && planAllowed && SqlText.isSingleSelect(sql)) {
       try (Connection connection = delegate.getConnection()) {
         plan = planProvider.getPlan(connection, sql);
       } catch (SQLException | RuntimeException e) {
-        // Plan retrieval failure must not affect the query result.
         LOGGER.fine(() -> "Failed to retrieve execution plan: " + e.getMessage());
-        plan = "";
       }
     }
     SlowQuery slowQuery =
@@ -93,12 +107,16 @@ public final class SlowQueryDataSource implements DataSource {
       buffer.addLast(slowQuery);
     }
     if (listener != null) {
-      listener.onSlowQuery(slowQuery);
+      try {
+        listener.onSlowQuery(slowQuery);
+      } catch (RuntimeException e) {
+        LOGGER.fine(() -> "Slow query listener failed: " + e.getMessage());
+      }
     }
   }
 
   /**
-   * Returns the latest slow queries, most recent first. The list is a snapshot.
+   * Returns the latest slow queries, oldest first. The list is a snapshot.
    *
    * @return an immutable snapshot of the buffered slow queries
    */
@@ -167,7 +185,7 @@ public final class SlowQueryDataSource implements DataSource {
 
   @Override
   public boolean isWrapperFor(Class<?> iface) throws SQLException {
-    if (iface.isInstance(this)) {
+    if (iface.isInstance(this) || iface.isInstance(delegate)) {
       return true;
     }
     return delegate.isWrapperFor(iface);
